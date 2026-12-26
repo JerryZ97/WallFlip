@@ -84,7 +84,7 @@ jobs:
           cp -r "/tmp/ncnn/ncnn-${NCNN_TAG}-android-vulkan/arm64-v8a" app/ncnn-android-vulkan/
 
       - name: Run unit tests and assemble debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+        run: bash gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK and test reports
         if: always()
