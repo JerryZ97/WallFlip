@@ -1108,7 +1108,6 @@ fun WallpaperDualCropEditor(
                     show = showVideoImportDialog,
                     titleColor = Color.White,
                     backgroundColor = Color(0xFF242424),
-                    exitDurationMillis = 360,
                     onDismissRequest = {},
                     onDismissFinished = { videoImportDialogMounted = false },
                     content = {
