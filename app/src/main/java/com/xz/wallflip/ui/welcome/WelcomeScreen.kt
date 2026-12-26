@@ -266,7 +266,8 @@ private fun WelcomeSetup(
                 checked = PermissionHelper.canScheduleExactAlarms(context),
                 onClick = {
                     Toast.makeText(context, "请允许精确闹钟权限，确保定时规则准点触发", Toast.LENGTH_SHORT).show()
-                    val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                    // API 37 起该常量在部分 SDK 预览包中不可用，直接使用等价的 action 字符串
+                    val intent = Intent("android.settings.REQUEST_SCHEDULE_EXACT_ALARM").apply {
                         data = Uri.fromParts("package", context.packageName, null)
                     }
                     runCatching { context.startActivity(intent) }
