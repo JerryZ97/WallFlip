@@ -1,6 +1,7 @@
 package com.xz.wallflip.domain.livewallpaper
 
 import android.app.KeyguardManager
+import android.app.WallpaperColors
 import android.app.WallpaperManager
 import android.content.BroadcastReceiver
 import android.content.ComponentCallbacks2
@@ -29,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -126,6 +128,11 @@ class WallFlipLiveWallpaperService : WallpaperService() {
         private val engineId = Integer.toHexString(System.identityHashCode(this))
         @Volatile private var wallpaperFlags: Int = 0
         @Volatile private var keyguardPollJob: kotlinx.coroutines.Job? = null
+        // 通过 onComputeColors / notifyColorsChanged 向系统上报当前壁纸颜色，
+        // 澎湃 OS 4 据此切换锁屏时钟与桌面文字的黑/白色
+        @Volatile private var reportedColors: WallpaperColors? = null
+        @Volatile private var lastColorNotifyTimeMs = 0L
+        private var colorNotifyJob: kotlinx.coroutines.Job? = null
 
         private var mediaPlayer: MediaPlayer? = null
         @Volatile private var videoGlPlayer: VideoGlPlayer? = null
@@ -394,6 +401,75 @@ class WallFlipLiveWallpaperService : WallpaperService() {
             wallpaperFlags = which
             Log.d(TAG, "[$engineId] onWallpaperFlagsChanged: $old -> $which")
             startRenderForCurrentSurface()
+            updateWallpaperColors(lastDrawnBitmap)
+        }
+
+        /**
+         * 系统请求壁纸颜色时回调（含引擎 attach 时的 requestWallpaperColors）。
+         * 优先返回绘制完成后缓存的颜色；若首帧尚未绘制，则基于已有位图即时计算一次。
+         */
+        override fun onComputeColors(): WallpaperColors? {
+            reportedColors?.let { return it }
+            val bitmap = lastDrawnBitmap
+            if (bitmap != null && !bitmap.isRecycled) {
+                return WallpaperColorResolver.resolve(bitmap, resolveIsLock()).also {
+                    reportedColors = it
+                }
+            }
+            return null
+        }
+
+        /** 壁纸绘制完成后异步计算颜色并通知系统；结果过期或颜色未变则跳过。 */
+        private fun updateWallpaperColors(bitmap: Bitmap?, checkCurrentDraw: Boolean = true) {
+            if (bitmap == null || bitmap.isRecycled) return
+            val isLock = resolveIsLock()
+            val drawnSource = lastDrawnSource
+            scope.launch {
+                val colors = withContext(Dispatchers.Default) {
+                    WallpaperColorResolver.resolve(bitmap, isLock)
+                }
+                if (!isActive || colors == null) return@launch
+                withContext(Dispatchers.Main) {
+                    // 计算期间壁纸可能已切换，丢弃过期结果
+                    if (checkCurrentDraw && (lastDrawnBitmap !== bitmap || lastDrawnSource !== drawnSource)) {
+                        return@withContext
+                    }
+                    notifyColorsIfChanged(colors)
+                }
+            }
+        }
+
+        /**
+         * Engine.notifyColorsChanged() 内部有 ~1s 限频，超限会直接丢弃且不补发。
+         * 因此仅在颜色真正变化时通知，快速连续换壁纸时延迟补发一次。
+         */
+        private fun notifyColorsIfChanged(colors: WallpaperColors) {
+            val previous = reportedColors
+            reportedColors = colors
+            if (previous != null && sameColors(previous, colors)) return
+
+            val now = System.currentTimeMillis()
+            val elapsed = now - lastColorNotifyTimeMs
+            colorNotifyJob?.cancel()
+            if (elapsed >= 1100L) {
+                lastColorNotifyTimeMs = now
+                notifyColorsChanged()
+            } else {
+                colorNotifyJob = scope.launch {
+                    delay(1100L - elapsed)
+                    if (!isActive) return@launch
+                    lastColorNotifyTimeMs = System.currentTimeMillis()
+                    notifyColorsChanged()
+                }
+            }
+        }
+
+        private fun sameColors(a: WallpaperColors, b: WallpaperColors): Boolean {
+            if (a.colorHints != b.colorHints) return false
+            if (a.primaryColor?.toArgb() != b.primaryColor?.toArgb()) return false
+            if (a.secondaryColor?.toArgb() != b.secondaryColor?.toArgb()) return false
+            if (a.tertiaryColor?.toArgb() != b.tertiaryColor?.toArgb()) return false
+            return true
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
@@ -470,6 +546,7 @@ class WallFlipLiveWallpaperService : WallpaperService() {
             Log.d(TAG, "onDestroy: Engine destroyed")
             activeJob?.cancel()
             livePhotoJob?.cancel()
+            colorNotifyJob?.cancel()
             videoGlPlayer?.release()
             videoGlPlayer = null
             try {
@@ -551,6 +628,9 @@ class WallFlipLiveWallpaperService : WallpaperService() {
             withContext(Dispatchers.Main) {
                 if (!isVisible && hasDrawnSuccessfully) {
                     Log.d(TAG, "loadAndDrawWallpaper: Engine is hidden, skipping draw to preserve animation state for later.")
+                    // 息屏时不重绘 Surface，但仍提前上报新壁纸颜色，
+                    // 保证下次亮屏时锁屏时钟/桌面文字首帧即为正确的黑白色
+                    updateWallpaperColors(bitmap, checkCurrentDraw = false)
                     return@withContext
                 }
 
@@ -606,6 +686,7 @@ class WallFlipLiveWallpaperService : WallpaperService() {
                     lastDrawnBitmap = bitmap
                     hasDrawnSuccessfully = true
                     Log.d(TAG, "loadAndDrawWallpaper: Updated last drawn state")
+                    updateWallpaperColors(bitmap)
 
                     // Try live photo / video playback after drawing static frame
                     when (resolvedSource) {
